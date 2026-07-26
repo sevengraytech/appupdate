@@ -1,223 +1,191 @@
-"""
-CryptoVault / StrongNode Capitals — FastAPI Application Entry Point
-"""
-import logging
-import os
-from pathlib import Path
-from contextlib import asynccontextmanager
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.orm import Session
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from backend.core.database import engine, SessionLocal, Base, run_sqlite_auto_migrations
+from backend.models import models
+from backend.routers import auth, user, transactions, investments, profits, loans, admin, claimback, password_reset, chatbot, visits
+from backend.routers.referrals import router as referrals_router
+from backend.core.crawl_protection import CrawlProtectionMiddleware, generate_challenge_token, generate_form_timing_token
 
-from backend.core.database import engine, Base, SessionLocal, run_sqlite_auto_migrations
+
+
+import os
 from backend.core.config import settings
-from backend.core.visitor_middleware import (
-    VisitorLoggingMiddleware,
-    start_visitor_log_purge_daemon,
-)
-
-from backend.models.models import InvestmentPlan, User, KYCStatus
-from backend.core.security import get_password_hash
-
-# ── Logging ──────────────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger(__name__)
-
-# ── Seed data ────────────────────────────────────────────────────────────────
-
-PLANS_SEED = [
-    {"name": "Starter", "daily_roi": 0.8, "min_amount": 50, "max_amount": 999, "duration_days": 30, "description": "Beginner-friendly plan with steady daily returns."},
-    {"name": "Growth", "daily_roi": 1.5, "min_amount": 1000, "max_amount": 4999, "duration_days": 60, "description": "Balanced growth for intermediate investors."},
-    {"name": "Premium", "daily_roi": 2.2, "min_amount": 5000, "max_amount": 24999, "duration_days": 90, "description": "High-yield premium investment tier."},
-    {"name": "Elite", "daily_roi": 3.0, "min_amount": 25000, "max_amount": 1000000, "duration_days": 120, "description": "Elite-level plan for large-scale investors."},
-]
 
 
-def seed_investment_plans():
-    """Insert default investment plans if table is empty."""
-    db: Session = SessionLocal()
-    try:
-        existing = db.query(InvestmentPlan).count()
-        if existing == 0:
-            for plan_data in PLANS_SEED:
-                db.add(InvestmentPlan(**plan_data))
-            db.commit()
-            logger.info("✅ Seeded %d investment plans", len(PLANS_SEED))
-        else:
-            logger.info("ℹ️  Investment plans already seeded (%d found)", existing)
-    except Exception as e:
-        db.rollback()
-        logger.warning("Seed plans skipped: %s", e)
-    finally:
-        db.close()
 
+Base.metadata.create_all(bind=engine)
 
-def seed_admin_user():
-    """Create default admin user if not exists."""
-    db: Session = SessionLocal()
-    try:
-        admin_email = "strongnodecapital@mailfence.com"
-        existing = db.query(User).filter(User.email == admin_email).first()
-        if not existing:
-            admin = User(
-                email=admin_email,
-                full_name="Admin StrongNode",
-                hashed_password=get_password_hash("Admin@123456"),
-                mobile="+1234567890",
-                country="US",
-                address="123 Admin St",
-                city="New York",
-                state="NY",
-                date_of_birth="1990-01-01",
-                wallet_address="0x" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0",
-                balance=0.0,
-                is_active=True,
-                is_admin=True,
-                email_verified=True,
-                registration_completed=True,
-                kyc_status=KYCStatus.APPROVED,
-                referral_code="ADMIN-REF-001",
+# ── Auto-migrate: add any columns the model defines that the DB doesn't yet have ──
+def _run_migrations():
+    """
+    Adds missing columns and tables on every startup.
+    Safe to run repeatedly — skips anything that already exists.
+    """
+    import sqlite3 as _sqlite3
+    db_path = engine.url.database
+    conn = _sqlite3.connect(db_path)
+    cur = conn.cursor()
+
+    # ── Column migrations ─────────────────────────────────────────────────
+    migrations = {
+        "users": [
+            ("registration_completed",      "BOOLEAN NOT NULL DEFAULT 0"),
+            ("activation_token",            "VARCHAR"),
+            ("activation_token_expires_at", "DATETIME"),
+
+            # Referral system columns (needed by current User model)
+            ("referral_code",              "VARCHAR"),
+            ("referrer_user_id",          "INTEGER"),
+            ("force_password_reset",     "BOOLEAN NOT NULL DEFAULT 0"),
+        ],
+        "investments": [
+            ("last_compounded_at", "DATETIME"),
+        ],
+    }
+
+    for table, columns in migrations.items():
+        cur.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cur.fetchall()}
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                print(f"✅ Migration: added {table}.{col_name}")
+
+    # ── Table creation (for tables not caught by create_all on existing DBs) ─
+    cur.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='password_reset_tokens'"
+    )
+    if not cur.fetchone():
+        cur.execute("""
+            CREATE TABLE password_reset_tokens (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                email      VARCHAR NOT NULL,
+                token_hash VARCHAR NOT NULL,
+                expires_at DATETIME NOT NULL,
+                used       BOOLEAN DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
-            db.add(admin)
+        """)
+        cur.execute("CREATE INDEX idx_prt_token_hash ON password_reset_tokens(token_hash)")
+        cur.execute("CREATE INDEX idx_prt_user_id    ON password_reset_tokens(user_id)")
+        print("✅ Migration: created password_reset_tokens table")
+
+    conn.commit()
+    conn.close()
+
+_run_migrations()
+
+app = FastAPI(title="StrongNodeCapital API", version="2.0.0", docs_url="/docs")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+from backend.core.visitor_middleware import VisitorLoggingMiddleware, start_visitor_log_purge_daemon
+
+app.add_middleware(VisitorLoggingMiddleware, enabled=True)
+
+# Periodically purge visitor logs older than retention window
+start_visitor_log_purge_daemon()
+
+
+def _run_monthly_compound():
+    """Background job: compounds interest for all users on the 1st of each month."""
+    import threading, secrets
+    from datetime import datetime
+    from backend.models.models import Investment, User, InvestmentStatus, ProfitLog, Transaction, TransactionType
+
+    def _compound():
+        db = SessionLocal()
+        try:
+            now = datetime.utcnow()
+            users = db.query(User).all()
+            for user in users:
+                investments = db.query(Investment).filter(
+                    Investment.user_id == user.id,
+                    Investment.status == InvestmentStatus.ACTIVE
+                ).all()
+                for inv in investments:
+                    last_compounded = inv.last_compounded_at or inv.start_date
+                    if (now - last_compounded).total_seconds() < 30 * 24 * 3600:
+                        continue
+                    inv.last_compounded_at = now
+                    monthly_rate = inv.plan.daily_roi * 30
+                    compound_gain = round(inv.amount * (monthly_rate / 100), 4)
+                    if compound_gain > 0:
+                        inv.amount += compound_gain
+                        user.balance += compound_gain
+                        user.total_profit += compound_gain
+                        inv.total_profit_earned += compound_gain
+                        db.add(ProfitLog(
+                            user_id=user.id, investment_id=inv.id,
+                            amount=compound_gain, description="Monthly compound interest"
+                        ))
+                        db.add(Transaction(
+                            user_id=user.id, type=TransactionType.PROFIT,
+                            amount=compound_gain, status=TransactionStatus.COMPLETED,
+                            description=f"Monthly compound interest — Investment #{inv.id}",
+                            reference="AUTO-CMP-" + secrets.token_hex(6).upper()
+                        ))
             db.commit()
-            logger.info("✅ Seeded admin user: %s", admin_email)
-        else:
-            logger.info("ℹ️  Admin user already exists")
-    except Exception as e:
-        db.rollback()
-        logger.warning("Seed admin skipped: %s", e)
-    finally:
-        db.close()
+        except Exception:
+            pass
+        finally:
+            db.close()
+
+    t = threading.Thread(target=_compound, daemon=True)
+    t.start()
 
 
-def seed_second_admin():
-    """Seed second admin email."""
-    db: Session = SessionLocal()
-    try:
-        admin_email2 = "sweetmail@gmail.com"
-        existing = db.query(User).filter(User.email == admin_email2).first()
-        if not existing:
-            admin2 = User(
-                email=admin_email2,
-                full_name="Admin SweetMail",
-                hashed_password=get_password_hash("Admin@123456"),
-                mobile="+1987654321",
-                country="US",
-                address="456 Admin Ave",
-                city="Los Angeles",
-                state="CA",
-                date_of_birth="1992-06-15",
-                wallet_address="0x" + "f0e1d2c3b4a5968778695a4b3c2d1e0f",
-                balance=0.0,
-                is_active=True,
-                is_admin=True,
-                email_verified=True,
-                registration_completed=True,
-                kyc_status=KYCStatus.APPROVED,
-                referral_code="ADMIN-REF-002",
-            )
-            db.add(admin2)
-            db.commit()
-            logger.info("✅ Seeded second admin: %s", admin_email2)
-    except Exception as e:
-        db.rollback()
-        logger.warning("Seed second admin skipped: %s", e)
-    finally:
-        db.close()
+from apscheduler.schedulers.background import BackgroundScheduler
+
+def _start_monthly_compound_scheduler():
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(
+        _run_monthly_compound,
+        "cron",
+        day=1,
+        hour=0,
+        minute=1,
+        id="monthly_compound_interest"
+    )
+    scheduler.start()
 
 
-# ── Lifecycle ────────────────────────────────────────────────────────────────
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application startup / shutdown lifecycle."""
-    logger.info("🚀 CryptoVault starting up...")
-
-    # 1. Create tables
-    Base.metadata.create_all(bind=engine)
-    logger.info("✅ Database tables created / verified")
-
-    # 2. Run auto-migrations for missing columns
-    run_sqlite_auto_migrations()
-    logger.info("✅ Auto-migrations applied")
-
-    # 3. Seed data
-    seed_investment_plans()
-    seed_admin_user()
-    seed_second_admin()
-
-    # 4. Start visitor log purge daemon
-    start_visitor_log_purge_daemon()
-    logger.info("✅ Visitor log purge daemon started")
-
-    yield
-
-    logger.info("🛑 CryptoVault shutting down...")
+_start_monthly_compound_scheduler()
 
 
-# ── FastAPI App ──────────────────────────────────────────────────────────────
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.status import HTTP_422_UNPROCESSABLE_ENTITY
 
-app = FastAPI(
-    title="CryptoVault API",
-    description="Crypto Investment Platform Backend",
-    version="2.0.0",
-    lifespan=lifespan,
-)
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    # Extract simple error messages to avoid ValueError serialization issues
+    details = []
+    for error in exc.errors():
+        detail = {
+            "field": ".".join(str(loc) for loc in error["loc"]),
+            "message": str(error["msg"])
+        }
+        details.append(detail)
+    
+    return JSONResponse(
+        status_code=HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "success": False,
+            "error": "Validation failed",
+            "details": details,
+            "message": "Please check your input data and try again."
+        }
+    )
 
-# ── CORS ─────────────────────────────────────────────────────────────────────
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    CORSMiddleware, allow_origins=["*"],
+    allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
 )
-
-# ── Visitor Logging Middleware ──────────────────────────────────────────────
-app.add_middleware(VisitorLoggingMiddleware)
-
-# ── Static Files (frontend) ─────────────────────────────────────────────────
-frontend_path = Path(__file__).parent / "frontend"
-if frontend_path.exists():
-    assets_path = frontend_path / "assets"
-    if assets_path.exists():
-        app.mount("/static", StaticFiles(directory=str(assets_path)), name="frontend-assets")
-        logger.info("✅ Frontend assets mounted at /static")
-
-    uploads_path = frontend_path / "uploads"
-    if uploads_path.exists():
-        app.mount("/uploads", StaticFiles(directory=str(uploads_path)), name="frontend-uploads")
-        logger.info("✅ Frontend uploads mounted at /uploads")
-
-    @app.get("/favicon.ico", include_in_schema=False)
-    async def favicon():
-        ico = frontend_path / "favicon.ico"
-        if ico.exists():
-            return FileResponse(ico)
-        raise HTTPException(status_code=404)
-
-    logger.info("✅ Frontend static files served from: %s", frontend_path)
-else:
-    logger.warning("⚠️  Frontend directory not found at: %s", frontend_path)
-
-# ── Import & include routers ────────────────────────────────────────────────
-from backend.routers import auth
-from backend.routers import user
-from backend.routers import transactions
-from backend.routers import investments
-from backend.routers import profits
-from backend.routers import loans
-from backend.routers import admin as admin_router
-from backend.routers import claimback
-from backend.routers import chatbot
-from backend.routers import password_reset
-from backend.routers import referrals
-from backend.routers import visits
 
 app.include_router(auth.router)
 app.include_router(user.router)
@@ -225,49 +193,219 @@ app.include_router(transactions.router)
 app.include_router(investments.router)
 app.include_router(profits.router)
 app.include_router(loans.router)
-app.include_router(admin_router.router)
+app.include_router(admin.router)
 app.include_router(claimback.router)
-app.include_router(chatbot.router)
 app.include_router(password_reset.router)
-app.include_router(referrals.router)
+app.include_router(chatbot.router)
+app.include_router(referrals_router)
 app.include_router(visits.router)
 
 
-# ── Health Check ─────────────────────────────────────────────────────────────
+# ── Anti-crawling challenge endpoints ──────────────────────────────────────
+
+@app.get("/api/challenge-token")
+def get_challenge_token():
+    """Return a time-limited HMAC challenge token for form submissions."""
+    token, _ = generate_challenge_token()
+    return {"challenge_token": token}
+
+
+@app.get("/api/form-timing-token")
+def get_form_timing_token():
+    """Return a one-time timing token for bot detection on forms."""
+    token = generate_form_timing_token()
+    return {"form_timing_token": token}
+
+
+frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
+uploads_dir = os.path.join(frontend_dir, "uploads")
+os.makedirs(uploads_dir, exist_ok=True)
+
+app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
+app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
+
+@app.get("/robots.txt")
+def robots_txt():
+    content = (
+        "User-agent: *\n"
+        "Disallow: /\n"
+        "Disallow: /dashboard\n"
+        "Disallow: /admin-panel\n"
+        "Disallow: /api/\n"
+        "Disallow: /uploads/\n"
+        "Allow: /$\n"
+        "Allow: /login\n"
+        "Allow: /register\n"
+        "Crawl-delay: 10\n"
+    )
+    from fastapi.responses import PlainTextResponse
+    return PlainTextResponse(content=content, media_type="text/plain")
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "version": "2.0.0"}
+    """Docker healthcheck endpoint."""
+    return {"status": "ok", "app": "StrongNode Capitals"}
+
+@app.get("/")
+def read_root():
+    return FileResponse(os.path.join(frontend_dir, "index.html"))
+
+@app.get("/dashboard")
+def read_dashboard():
+    return FileResponse(os.path.join(frontend_dir, "dashboard.html"))
+
+@app.get("/login")
+def read_login():
+    return FileResponse(os.path.join(frontend_dir, "login.html"))
+
+@app.get("/reset-password")
+def read_reset_password():
+    return FileResponse(os.path.join(frontend_dir, "reset_password.html"))
+
+@app.get("/activate")
+def read_activate():
+    return FileResponse(os.path.join(frontend_dir, "activate.html"))
+
+@app.get("/register")
+def read_register():
+    return FileResponse(os.path.join(frontend_dir, "register.html"))
 
 
-@app.get("/api/health")
-def api_health():
-    return {"status": "healthy", "version": "2.0.0"}
+@app.get("/admin-panel")
+def read_admin():
+    return FileResponse(os.path.join(frontend_dir, "admin.html"))
+
+@app.on_event("startup")
+def validate_production_config():
+    """Fail loudly on startup if required production settings are missing."""
+    from backend.core.config import settings
+    import logging
+    _log = logging.getLogger("startup")
+
+    if getattr(settings, "ENVIRONMENT", "development") != "production":
+        _log.info("Development mode — skipping production config validation.")
+        return
+
+    errors = []
+    if not settings.SMTP_PASS:
+        errors.append("SMTP_PASS is not set. Email delivery will not work.")
+    if not settings.SMTP_USER:
+        errors.append("SMTP_USER is not set. Email delivery will not work.")
+    if settings.SECRET_KEY in (
+        "cryptovault-super-secret-key-change-in-production-2024",
+        "change-this-to-a-long-random-secret-in-production",
+        "",
+    ):
+        errors.append("SECRET_KEY is using the default insecure value. Set a strong random secret.")
+
+    if errors:
+        for e in errors:
+            _log.critical(f"[CONFIG ERROR] {e}")
+        raise RuntimeError(
+            "Application cannot start: production configuration is incomplete.\n"
+            + "\n".join(f"  - {e}" for e in errors)
+        )
+    _log.info("Production config validated OK.")
 
 
-# ── Frontend HTML fallback ───────────────────────────────────────────────────
+@app.on_event("startup")
+def seed_data():
+    from backend.models.models import InvestmentPlan, User, PromoCode, AdminSettings
+    from backend.core.security import get_password_hash
+    db = SessionLocal()
+    try:
+        # Seed investment plans
+        if db.query(InvestmentPlan).count() == 0:
+            db.add_all([
+                InvestmentPlan(name="Starter", daily_roi=0.8, min_amount=50, max_amount=999,
+                               duration_days=30, description="Perfect for new investors. Low risk, steady returns."),
+                InvestmentPlan(name="Growth", daily_roi=1.5, min_amount=1000, max_amount=4999,
+                               duration_days=60, description="Accelerated growth for intermediate investors."),
+                InvestmentPlan(name="Premium", daily_roi=2.2, min_amount=5000, max_amount=24999,
+                               duration_days=90, description="High-yield plan with maximum ROI potential."),
+                InvestmentPlan(name="Elite", daily_roi=3.0, min_amount=25000, max_amount=1000000,
+                               duration_days=120, description="Institutional-grade returns for serious investors."),
+            ])
+            print("✅ Investment plans seeded.")
 
-@app.get("/", include_in_schema=False)
-async def serve_index():
-    if (frontend_path / "index.html").exists():
-        return FileResponse(frontend_path / "index.html")
-    raise HTTPException(status_code=404)
+        # Seed default admin account (force verification + login capability)
+        # This ensures the admin can always log in even if the DB already has a partial/old record.
+        import secrets as sec
+        rand_digits = ''.join(str(sec.randbelow(10)) for _ in range(10))
+        admin_mobile = "+" + rand_digits
 
-@app.get("/{page_name}", include_in_schema=False)
-async def serve_frontend_page(page_name: str = "index"):
-    if page_name in ("health", "api", "docs", "redoc", "openapi.json"):
-        raise HTTPException(status_code=404)
-    file_path = frontend_path / f"{page_name}.html"
-    if file_path.exists():
-        return FileResponse(file_path)
-    if (frontend_path / "index.html").exists():
-        return FileResponse(frontend_path / "index.html")
-    raise HTTPException(status_code=404)
+        admin_email = settings.ADMIN_EMAIL
+        admin_password = settings.ADMIN_PASSWORD
+
+        admin_user = db.query(User).filter(User.email == admin_email).first()
+        if not admin_user:
+            admin_user = User(
+                email=admin_email,
+                full_name="Platform Admin",
+                mobile=admin_mobile,
+                country="N/A",
+                address="N/A",
+                city="N/A",
+                state="N/A",
+                date_of_birth="1970-01-01",
+                hashed_password=get_password_hash(admin_password),
+                wallet_address="0x" + sec.token_hex(20),
+                is_admin=True,
+                is_active=True,
+                email_verified=True,
+                kyc_status="approved",
+                bonus_credited=True,
+            )
+            db.add(admin_user)
+
+# Force admin flags and password on every startup
+        admin_user.is_admin = True
+        admin_user.is_active = True
+        admin_user.email_verified = True
+        
+        admin_user.kyc_status = "approved"
+        admin_user.bonus_credited = True
+        admin_user.hashed_password = get_password_hash(admin_password)
+
+        # Ensure required profile fields exist
+        admin_user.full_name = admin_user.full_name or "Platform Admin"
+        admin_user.mobile = admin_user.mobile or admin_mobile
+        admin_user.country = admin_user.country or "N/A"
+        admin_user.address = admin_user.address or "N/A"
+        admin_user.city = admin_user.city or "N/A"
+        admin_user.state = admin_user.state or "N/A"
+        admin_user.wallet_address = admin_user.wallet_address or ("0x" + sec.token_hex(20))
+        admin_user.referral_code = admin_user.referral_code or ("REF-" + sec.token_hex(6).upper())
+
+        # Seed default referral percentage setting
+        referral_setting = db.query(AdminSettings).filter(AdminSettings.key == "referral_percentage").first()
+        if not referral_setting:
+            db.add(AdminSettings(key="referral_percentage", value="5.0"))
+
+        db.commit()
+        print(f"✅ Admin ensured & forced login: {admin_email} / {admin_password}")
+
+        # Mark extra admin emails (from settings) as admin if they already exist
+        for extra_email in settings.admin_emails[1:]:  # skip the primary admin email
+            extra_user = db.query(User).filter(User.email == extra_email).first()
+            if extra_user and not extra_user.is_admin:
+                extra_user.is_admin = True
+                extra_user.is_active = True
+                print(f"✅ Updated admin role for: {extra_email}")
 
 
-# ── Entry point ──────────────────────────────────────────────────────────────
+        # Seed default promo codes
+        if db.query(PromoCode).count() == 0:
+            db.add_all([
+                PromoCode(code="WELCOME100", bonus_amount=100.0, max_uses=500,
+                          description="Standard promo — $100 welcome bonus"),
+                PromoCode(code="VIP200", bonus_amount=200.0, max_uses=50,
+                          description="VIP promo — $200 welcome bonus"),
+                PromoCode(code="LAUNCH50", bonus_amount=150.0, max_uses=200,
+                          description="Launch special — $150 bonus"),
+            ])
+            print("✅ Promo codes seeded: WELCOME100, VIP200, LAUNCH50")
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=int(os.environ.get("PORT", 8080)), reload=True)
-
+        db.commit()
+    finally:
+        db.close()

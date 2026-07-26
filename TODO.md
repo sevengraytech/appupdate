@@ -1,10 +1,11 @@
-# TODO
+# KYC Image Display in Admin Panel - Implementation Plan
 
-- [ ] Update `frontend/dashboard.html` live market chart section to match `frontend/index.html` (BTC/ETH/XRP, OHLC from CoinGecko, 3s ticks, 30s live price refresh, same UI labels/badges).
-- [ ] Add FAQ chatbot panel to `frontend/dashboard.html`.
-  - [x] Create chat UI (messages container, input, send button)
-  - [x] Add JS to call `POST /chatbot/message` and render bot replies
-  - [x] Wire Enter key to send
-- [ ] Smoke test: open `/dashboard`, verify charts render + tick; verify FAQ bot works.
+## Backend Changes (`backend/routers/admin.py`)
+- [x] Add `front_image_url` and `selfie_url` to the KYC list endpoint response
+- [x] Create new `GET /admin/kyc/{submission_id}` endpoint for single KYC detail
 
+## Frontend Changes (`frontend/admin.html`)
+- [x] Update `openKYCModal()` to use new dedicated endpoint
+- [x] Update modal to display actual images (front + selfie) with zoom
+- [x] Add CSS for image display (thumbnails, lightbox, etc.)
 
